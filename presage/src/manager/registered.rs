@@ -16,12 +16,13 @@ use libsignal_service::{
     configuration::{ServiceConfiguration, SignalServers},
     content::{Content, ContentBody, Metadata},
     encrypt_device_name,
-    groups_v2::{decrypt_group, GroupsManager, InMemoryCredentialsCache},
+    groups_v2::{decrypt_group, GroupOperations, GroupsManager, InMemoryCredentialsCache},
     messagepipe::{Incoming, MessagePipe, ServiceCredentials},
     prelude::{phonenumber::PhoneNumber, MessageSenderError, ProtobufMessage, Uuid},
     profile_cipher::ProfileCipher,
     proto::{
         data_message::Delete,
+        group_change::{actions::PromoteMemberPendingProfileKeyAction, Actions},
         sync_message::{
             self, sticker_pack_operation, Content as SyncContent, StickerPackOperation,
         },
@@ -1134,6 +1135,98 @@ impl<S: Store> Manager<S, Registered> {
             .collect())
     }
 
+    /// Accepts an invitation to the group with this master key: promotes our
+    /// pending membership, proving our profile key with a credential.
+    pub async fn accept_group_invitation(
+        &mut self,
+        master_key_bytes: &[u8],
+    ) -> Result<(), Error<S::Error>> {
+        let master_key: GroupMasterKeyBytes = master_key_bytes.try_into()?;
+        let server_public_params = self
+            .state
+            .service_configuration()
+            .zkgroup_server_public_params;
+        let credential = self
+            .identified_websocket(false)
+            .await?
+            .retrieve_expiring_profile_key_credential(
+                &mut rand::rng(),
+                self.state.data.service_ids.aci(),
+                self.state.data.profile_key,
+                &server_public_params,
+            )
+            .await?;
+        let operations = group_operations(&master_key);
+        let accept = PromoteMemberPendingProfileKeyAction {
+            presentation: operations.create_member_presentation(&server_public_params, &credential),
+            ..Default::default()
+        };
+        self.change_group(
+            master_key,
+            Actions {
+                promote_members_pending_profile_key: vec![accept],
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Declines an invitation to the group with this master key, sent to
+    /// `invitee`: our account or our phone number's identity.
+    pub async fn decline_group_invitation(
+        &mut self,
+        master_key_bytes: &[u8],
+        invitee: ServiceId,
+    ) -> Result<(), Error<S::Error>> {
+        let master_key: GroupMasterKeyBytes = master_key_bytes.try_into()?;
+        let decline = group_operations(&master_key).build_remove_pending_member_action(invitee)?;
+        self.change_group(
+            master_key,
+            Actions {
+                delete_members_pending_profile_key: vec![decline],
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Commits a change to the group's next revision, stores the group as it
+    /// then is, and tells its members, as Signal clients do.
+    async fn change_group(
+        &mut self,
+        master_key: GroupMasterKeyBytes,
+        mut actions: Actions,
+    ) -> Result<(), Error<S::Error>> {
+        let group = self
+            .store
+            .group(master_key)
+            .await?
+            .ok_or(Error::UnknownGroup)?;
+        let revision = group.revision + 1;
+        actions.version = revision;
+        let mut groups_manager = Box::pin(self.groups_manager()).await?;
+        let change = groups_manager
+            .modify_group(&mut rand::rng(), &master_key, actions)
+            .await?;
+        upsert_group(&self.store, &mut groups_manager, &master_key, &revision).await?;
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as u64);
+        let update = DataMessage {
+            group_v2: Some(GroupContextV2 {
+                master_key: Some(master_key.to_vec()),
+                revision: Some(revision),
+                group_change: Some(change.encode_to_vec()),
+                ..Default::default()
+            }),
+            timestamp: Some(timestamp),
+            ..Default::default()
+        };
+        self.send_message_to_group(&master_key, update, timestamp)
+            .await
+            .map(drop)
+    }
+
     /// Resolves a username (which has a text part and an additional random number) to its account identity
     /// for sending messages.
     pub async fn lookup_username(
@@ -1167,7 +1260,9 @@ impl<S: Store> Manager<S, Registered> {
         // TODO: Populate this flag based on the recipient information
         //
         // Issue <https://github.com/whisperfish/presage/issues/252>
-        let include_pni_signature = false;
+        // Proves to the peer that our phone number's identity is ours, so
+        // their contact for our number and our account become one.
+        let include_pni_signature = true;
         let thread = Thread::Contact(recipient);
         let mut content_body: ContentBody = message.into();
 
@@ -2011,6 +2106,12 @@ async fn save_unknown_group<S: Store>(
         Err(error) => return Err(error.into()),
     }
     Ok(())
+}
+
+fn group_operations(master_key: &GroupMasterKeyBytes) -> GroupOperations {
+    GroupOperations::new(GroupSecretParams::derive_from_master_key(
+        GroupMasterKey::new(*master_key),
+    ))
 }
 
 async fn upsert_group<S: Store>(
