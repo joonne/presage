@@ -22,7 +22,12 @@ use libsignal_service::{
     profile_cipher::ProfileCipher,
     proto::{
         data_message::Delete,
-        group_change::{actions::PromoteMemberPendingProfileKeyAction, Actions},
+        group_change::{
+            actions::{
+                PromoteMemberPendingPniAciProfileKeyAction, PromoteMemberPendingProfileKeyAction,
+            },
+            Actions,
+        },
         sync_message::{
             self, sticker_pack_operation, Content as SyncContent, StickerPackOperation,
         },
@@ -1135,11 +1140,14 @@ impl<S: Store> Manager<S, Registered> {
             .collect())
     }
 
-    /// Accepts an invitation to the group with this master key: promotes our
-    /// pending membership, proving our profile key with a credential.
+    /// Accepts an invitation to the group with this master key, sent to
+    /// `invitee`: our account or our phone number's identity. Promotes our
+    /// pending membership, proving our profile key with a credential; the
+    /// group change's authorization proves the phone number's identity.
     pub async fn accept_group_invitation(
         &mut self,
         master_key_bytes: &[u8],
+        invitee: ServiceId,
     ) -> Result<(), Error<S::Error>> {
         let master_key: GroupMasterKeyBytes = master_key_bytes.try_into()?;
         let server_public_params = self
@@ -1156,19 +1164,10 @@ impl<S: Store> Manager<S, Registered> {
                 &server_public_params,
             )
             .await?;
-        let operations = group_operations(&master_key);
-        let accept = PromoteMemberPendingProfileKeyAction {
-            presentation: operations.create_member_presentation(&server_public_params, &credential),
-            ..Default::default()
-        };
-        self.change_group(
-            master_key,
-            Actions {
-                promote_members_pending_profile_key: vec![accept],
-                ..Default::default()
-            },
-        )
-        .await
+        let presentation = group_operations(&master_key)
+            .create_member_presentation(&server_public_params, &credential);
+        self.change_group(master_key, acceptance(invitee, presentation))
+            .await
     }
 
     /// Declines an invitation to the group with this master key, sent to
@@ -2108,6 +2107,29 @@ async fn save_unknown_group<S: Store>(
     Ok(())
 }
 
+/// The change that accepts an invitation sent to `invitee`, proving our
+/// profile key with `presentation`.
+fn acceptance(invitee: ServiceId, presentation: Vec<u8>) -> Actions {
+    match invitee {
+        ServiceId::Pni(_) => Actions {
+            promote_members_pending_pni_aci_profile_key: vec![
+                PromoteMemberPendingPniAciProfileKeyAction {
+                    presentation,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+        ServiceId::Aci(_) => Actions {
+            promote_members_pending_profile_key: vec![PromoteMemberPendingProfileKeyAction {
+                presentation,
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    }
+}
+
 fn group_operations(master_key: &GroupMasterKeyBytes) -> GroupOperations {
     GroupOperations::new(GroupSecretParams::derive_from_master_key(
         GroupMasterKey::new(*master_key),
@@ -2633,4 +2655,49 @@ async fn register_pre_keys_kind<S: PreKeysStore>(
 
     trace!("registered pre keys");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use libsignal_service::prelude::Uuid;
+    use libsignal_service::proto::group_change::actions::{
+        PromoteMemberPendingPniAciProfileKeyAction, PromoteMemberPendingProfileKeyAction,
+    };
+    use libsignal_service::protocol::{Aci, Pni, ServiceId};
+
+    use super::acceptance;
+
+    #[test]
+    fn an_invitation_to_our_number_is_accepted_by_promoting_the_number() {
+        let number = ServiceId::from(Pni::from(Uuid::from_u128(7)));
+
+        let actions = acceptance(number, vec![1, 2, 3]);
+
+        assert_eq!(
+            actions.promote_members_pending_pni_aci_profile_key,
+            vec![PromoteMemberPendingPniAciProfileKeyAction {
+                presentation: vec![1, 2, 3],
+                ..Default::default()
+            }]
+        );
+        assert!(actions.promote_members_pending_profile_key.is_empty());
+    }
+
+    #[test]
+    fn an_invitation_to_our_account_is_accepted_by_promoting_the_account() {
+        let account = ServiceId::from(Aci::from(Uuid::from_u128(7)));
+
+        let actions = acceptance(account, vec![1, 2, 3]);
+
+        assert_eq!(
+            actions.promote_members_pending_profile_key,
+            vec![PromoteMemberPendingProfileKeyAction {
+                presentation: vec![1, 2, 3],
+                ..Default::default()
+            }]
+        );
+        assert!(actions
+            .promote_members_pending_pni_aci_profile_key
+            .is_empty());
+    }
 }
