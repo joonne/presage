@@ -8,7 +8,7 @@ license = "AGPL-3.0-only"
 default = ["bundled-sqlcipher"]
 bundled-sqlcipher = ["libsqlite3-sys/bundled-sqlcipher", "sqlx/sqlite"]
 unbundled-sqlcipher = ["libsqlite3-sys/sqlcipher", "sqlx/sqlite-unbundled"]
-cdsi = ["presage/cdsi", "libsqlite3-sys/bundled-sqlcipher-custom-crypto"]
+cdsi = ["presage/cdsi", "libsqlite3-sys/bundled-sqlcipher-custom-crypto", "sqlx/sqlite"]
 
 [dependencies]
 presage = { path = "../presage", default-features = false }
