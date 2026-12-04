@@ -3460,6 +3460,7 @@ dependencies = [
  "derive_more",
  "futures",
  "hex",
+ "libsignal-net",
  "libsignal-service",
  "mime",
  "percent-encoding",

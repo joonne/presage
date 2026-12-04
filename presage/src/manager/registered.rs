@@ -1117,6 +1117,20 @@ impl<S: Store> Manager<S, Registered> {
         &mut self,
         phone_numbers: impl IntoIterator<Item = P>,
     ) -> Result<Vec<(PhoneNumber, Option<ServiceId>)>, Error<S::Error>> {
+        self.discover_contacts(phone_numbers, []).await
+    }
+
+    /// Resolves phone numbers to accounts as `discover_contacts_by_phone_number`
+    /// does. A number alone gives its phone number identity (PNI); the `known`
+    /// accounts, with their profile keys, come back as their ACI where their
+    /// number is among those looked up.
+    #[cfg(feature = "cdsi")]
+    pub async fn discover_contacts<P: TryIntoE164>(
+        &mut self,
+        phone_numbers: impl IntoIterator<Item = P>,
+        known: impl IntoIterator<Item = (Aci, ProfileKey)>,
+    ) -> Result<Vec<(PhoneNumber, Option<ServiceId>)>, Error<S::Error>> {
+        use libsignal_net::cdsi::AciAndAccessKey;
         use libsignal_service::websocket::directory::LookupRequest;
 
         let mut ws = self.identified_websocket(false).await?;
@@ -1125,6 +1139,13 @@ impl<S: Store> Manager<S, Registered> {
             new_e164s: phone_numbers
                 .into_iter()
                 .filter_map(|p| p.try_into_e164().ok())
+                .collect(),
+            acis_and_access_keys: known
+                .into_iter()
+                .map(|(aci, profile_key)| AciAndAccessKey {
+                    aci,
+                    access_key: profile_key.derive_access_key(),
+                })
                 .collect(),
             ..Default::default()
         };
