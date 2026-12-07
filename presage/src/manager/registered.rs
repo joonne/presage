@@ -58,7 +58,8 @@ use libsignal_service::{
     AccountManager, Profile, ServiceIdExt,
 };
 use libsignal_service::{
-    libsignal_account_keys::AccountEntropyPool, proto::addressable_message::Author,
+    libsignal_account_keys::{AccountEntropyPool, SvrKey},
+    proto::{addressable_message::Author, DeviceName},
 };
 use rand::rng;
 use serde::{Deserialize, Serialize};
@@ -2579,6 +2580,42 @@ async fn upsert_contact_from_profile<S: Store>(
     Ok(())
 }
 
+/// The account attributes this device gives Signal. With the account key,
+/// they carry the recovery password derived from it.
+fn account_attributes(
+    registration_id: u32,
+    pni_registration_id: u32,
+    profile_key: &ProfileKey,
+    name: Option<DeviceName>,
+    account_entropy_pool: Option<&AccountEntropyPool>,
+) -> AccountAttributes {
+    AccountAttributes {
+        fetches_messages: true,
+        registration_id,
+        pni_registration_id,
+        name,
+        registration_lock: None,
+        unidentified_access_key: Some(profile_key.derive_access_key().to_vec()),
+        unrestricted_unidentified_access: false,
+        capabilities: Some(DeviceCapabilities {
+            storage: true,
+            transfer: false,
+            attachment_backfill: false,
+            spqr: true,
+            profiles_v2: false,
+            username_change_sync_message: true,
+        }),
+        discoverable_by_phone_number: true,
+        recovery_password: account_entropy_pool.map(|key| {
+            SvrKey::new(key.derive_svr_key())
+                .derive_registration_recovery_password()
+                .to_vec()
+        }),
+        video: false,
+        voice: false,
+    }
+}
+
 async fn set_account_attributes<S: Store>(
     account_manager: &mut AccountManager,
     store: &S,
@@ -2600,28 +2637,26 @@ async fn set_account_attributes<S: Store>(
         None
     };
 
+    // A primary device's account key: its recovery password lets the
+    // number register again without SMS. Linked devices have none.
+    let account_entropy_pool = match store.fetch_account_entropy_pool().await? {
+        Some(key) => Some(key),
+        None if data.device_name.is_none() => {
+            let key = AccountEntropyPool::generate(&mut rng());
+            store.store_account_entropy_pool(Some(&key)).await?;
+            Some(key)
+        }
+        None => None,
+    };
+
     account_manager
-        .set_account_attributes(AccountAttributes {
-            fetches_messages: true,
-            registration_id: data.registration_id,
+        .set_account_attributes(account_attributes(
+            data.registration_id,
             pni_registration_id,
+            &data.profile_key,
             name,
-            registration_lock: None,
-            unidentified_access_key: Some(data.profile_key.derive_access_key().to_vec()),
-            unrestricted_unidentified_access: false,
-            capabilities: Some(DeviceCapabilities {
-                storage: true,
-                transfer: false,
-                attachment_backfill: false,
-                spqr: true,
-                profiles_v2: false,
-                username_change_sync_message: true,
-            }),
-            discoverable_by_phone_number: true,
-            recovery_password: None,
-            video: false,
-            voice: false,
-        })
+            account_entropy_pool.as_ref(),
+        ))
         .await?;
 
     trace!("done setting account attributes");
@@ -2686,7 +2721,33 @@ mod tests {
     };
     use libsignal_service::protocol::{Aci, Pni, ServiceId};
 
-    use super::acceptance;
+    use libsignal_service::libsignal_account_keys::{AccountEntropyPool, SvrKey};
+    use libsignal_service::zkgroup::profiles::ProfileKey;
+
+    use super::{acceptance, account_attributes};
+
+    #[test]
+    fn without_an_account_key_there_is_no_recovery_password() {
+        let attributes = account_attributes(1, 2, &ProfileKey::create([3; 32]), None, None);
+
+        assert_eq!(attributes.recovery_password, None);
+    }
+
+    #[test]
+    fn a_primary_device_gives_the_recovery_password_of_its_account_key() {
+        let key = AccountEntropyPool::generate(&mut rand::rng());
+
+        let attributes = account_attributes(1, 2, &ProfileKey::create([3; 32]), None, Some(&key));
+
+        assert_eq!(
+            attributes.recovery_password,
+            Some(
+                SvrKey::new(key.derive_svr_key())
+                    .derive_registration_recovery_password()
+                    .to_vec()
+            )
+        );
+    }
 
     #[test]
     fn an_invitation_to_our_number_is_accepted_by_promoting_the_number() {
