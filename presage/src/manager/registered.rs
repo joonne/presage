@@ -2588,13 +2588,18 @@ fn account_attributes(
     profile_key: &ProfileKey,
     name: Option<DeviceName>,
     account_entropy_pool: Option<&AccountEntropyPool>,
+    registration_lock: bool,
 ) -> AccountAttributes {
+    let svr_key = account_entropy_pool.map(|key| SvrKey::new(key.derive_svr_key()));
     AccountAttributes {
         fetches_messages: true,
         registration_id,
         pni_registration_id,
         name,
-        registration_lock: None,
+        registration_lock: svr_key
+            .as_ref()
+            .filter(|_| registration_lock)
+            .map(|key| hex::encode(key.derive_registration_lock())),
         unidentified_access_key: Some(profile_key.derive_access_key().to_vec()),
         unrestricted_unidentified_access: false,
         capabilities: Some(DeviceCapabilities {
@@ -2606,11 +2611,9 @@ fn account_attributes(
             username_change_sync_message: true,
         }),
         discoverable_by_phone_number: true,
-        recovery_password: account_entropy_pool.map(|key| {
-            SvrKey::new(key.derive_svr_key())
-                .derive_registration_recovery_password()
-                .to_vec()
-        }),
+        recovery_password: svr_key
+            .as_ref()
+            .map(|key| key.derive_registration_recovery_password().to_vec()),
         video: false,
         voice: false,
     }
@@ -2656,6 +2659,7 @@ async fn set_account_attributes<S: Store>(
             &data.profile_key,
             name,
             account_entropy_pool.as_ref(),
+            store.registration_lock().await?,
         ))
         .await?;
 
@@ -2728,7 +2732,7 @@ mod tests {
 
     #[test]
     fn without_an_account_key_there_is_no_recovery_password() {
-        let attributes = account_attributes(1, 2, &ProfileKey::create([3; 32]), None, None);
+        let attributes = account_attributes(1, 2, &ProfileKey::create([3; 32]), None, None, false);
 
         assert_eq!(attributes.recovery_password, None);
     }
@@ -2737,7 +2741,8 @@ mod tests {
     fn a_primary_device_gives_the_recovery_password_of_its_account_key() {
         let key = AccountEntropyPool::generate(&mut rand::rng());
 
-        let attributes = account_attributes(1, 2, &ProfileKey::create([3; 32]), None, Some(&key));
+        let attributes =
+            account_attributes(1, 2, &ProfileKey::create([3; 32]), None, Some(&key), false);
 
         assert_eq!(
             attributes.recovery_password,
@@ -2747,6 +2752,38 @@ mod tests {
                     .to_vec()
             )
         );
+    }
+
+    #[test]
+    fn without_a_pin_there_is_no_registration_lock() {
+        let key = AccountEntropyPool::generate(&mut rand::rng());
+
+        let attributes =
+            account_attributes(1, 2, &ProfileKey::create([3; 32]), None, Some(&key), false);
+
+        assert_eq!(attributes.registration_lock, None);
+    }
+
+    #[test]
+    fn with_a_pin_the_registration_lock_is_that_of_the_account_key() {
+        let key = AccountEntropyPool::generate(&mut rand::rng());
+
+        let attributes =
+            account_attributes(1, 2, &ProfileKey::create([3; 32]), None, Some(&key), true);
+
+        assert_eq!(
+            attributes.registration_lock,
+            Some(hex::encode(
+                SvrKey::new(key.derive_svr_key()).derive_registration_lock()
+            ))
+        );
+    }
+
+    #[test]
+    fn without_an_account_key_there_is_no_registration_lock() {
+        let attributes = account_attributes(1, 2, &ProfileKey::create([3; 32]), None, None, true);
+
+        assert_eq!(attributes.registration_lock, None);
     }
 
     #[test]

@@ -144,6 +144,15 @@ pub trait StateStore {
         &self,
         aep: Option<&AccountEntropyPool>,
     ) -> impl Future<Output = Result<(), Self::StateStoreError>>;
+
+    /// Whether the account has registration lock on: set with a PIN, and
+    /// sent with the account attributes on each connection to keep it on.
+    fn registration_lock(&self) -> impl Future<Output = Result<bool, Self::StateStoreError>>;
+
+    fn store_registration_lock(
+        &self,
+        on: bool,
+    ) -> impl Future<Output = Result<(), Self::StateStoreError>>;
 }
 
 /// Stores messages, contacts, groups and profiles

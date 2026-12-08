@@ -316,6 +316,24 @@ impl StateStore for SqliteStore {
         }
         Ok(())
     }
+
+    async fn registration_lock(&self) -> Result<bool, Self::StateStoreError> {
+        let on =
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM kv WHERE key = 'registration_lock'")
+                .fetch_one(&self.db)
+                .await?;
+        Ok(on > 0)
+    }
+
+    async fn store_registration_lock(&self, on: bool) -> Result<(), Self::StateStoreError> {
+        let statement = if on {
+            "INSERT OR REPLACE INTO kv (key, value) VALUES ('registration_lock', X'01')"
+        } else {
+            "DELETE FROM kv WHERE key = 'registration_lock'"
+        };
+        sqlx::query(statement).execute(&self.db).await?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -333,5 +351,40 @@ mod tests {
 
         assert!(clone.db.is_closed());
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_new_store_has_no_registration_lock() {
+        let store = SqliteStore::open(":memory:", OnNewIdentity::Trust)
+            .await
+            .unwrap();
+
+        assert!(!store.registration_lock().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_registration_lock_is_kept_across_opening() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db3");
+        let path = path.to_str().unwrap();
+        let store = SqliteStore::open(path, OnNewIdentity::Trust).await.unwrap();
+        store.store_registration_lock(true).await.unwrap();
+        store.close().await.unwrap();
+
+        let reopened = SqliteStore::open(path, OnNewIdentity::Trust).await.unwrap();
+
+        assert!(reopened.registration_lock().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_registration_lock_can_be_turned_off() {
+        let store = SqliteStore::open(":memory:", OnNewIdentity::Trust)
+            .await
+            .unwrap();
+        store.store_registration_lock(true).await.unwrap();
+
+        store.store_registration_lock(false).await.unwrap();
+
+        assert!(!store.registration_lock().await.unwrap());
     }
 }

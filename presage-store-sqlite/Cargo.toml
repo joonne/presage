@@ -33,3 +33,4 @@ libsqlite3-sys = { version = "0.36.0", features = [] }
 [dev-dependencies]
 tokio = { version = "1.48.0", features = ["rt", "macros"] }
 rand = "0.9"
+tempfile = "3"
