@@ -15,6 +15,8 @@ pub use self::confirmation::Confirmation;
 pub use self::linking::Linking;
 pub use self::registered::{Registered, RegistrationData, RegistrationType};
 pub use self::registration::{Registration, RegistrationOptions};
+#[cfg(feature = "cdsi")]
+pub use self::svr2::{restore_svr_key, RestoreError};
 
 /// Signal manager
 ///

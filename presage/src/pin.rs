@@ -30,6 +30,29 @@ impl Pin {
     }
 }
 
+/// What a PIN derives for the SVR2 user `username` in the enclave group
+/// `group_id`: the access key the backup is kept under, and the key that
+/// opens it.
+pub struct PinKeys(PinHash);
+
+impl PinKeys {
+    pub fn new(pin: &Pin, username: &str, group_id: u64) -> Self {
+        Self(
+            PinHash::create(pin.0.as_bytes(), &PinHash::make_salt(username, group_id))
+                .expect("Argon2 takes a PIN of any length"),
+        )
+    }
+
+    pub fn access_key(&self) -> [u8; 32] {
+        self.0.access_key
+    }
+
+    /// The SVR key in restored backup `data`, if it opens with this PIN.
+    pub fn open(&self, data: &[u8]) -> Option<[u8; 32]> {
+        self.0.decode_master_key(data.try_into().ok()?)
+    }
+}
+
 /// The backup of `account_key` under `pin`, for the SVR2 user `username`
 /// in the enclave group `group_id`.
 pub fn backup(
@@ -38,8 +61,7 @@ pub fn backup(
     group_id: u64,
     account_key: &AccountEntropyPool,
 ) -> Svr2Backup {
-    let hash = PinHash::create(pin.0.as_bytes(), &PinHash::make_salt(username, group_id))
-        .expect("Argon2 takes a PIN of any length");
+    let PinKeys(hash) = PinKeys::new(pin, username, group_id);
     Svr2Backup {
         access_key: hash.access_key,
         data: hash.encode_master_key(&account_key.derive_svr_key()),
@@ -48,9 +70,9 @@ pub fn backup(
 
 #[cfg(test)]
 mod tests {
-    use libsignal_service::libsignal_account_keys::{AccountEntropyPool, PinHash};
+    use libsignal_service::libsignal_account_keys::AccountEntropyPool;
 
-    use super::{backup, Pin};
+    use super::{backup, Pin, PinKeys};
 
     const USERNAME: &str = "a1b2c3";
     const GROUP_ID: u64 = 0x0123_4567_89ab_cdef;
@@ -83,28 +105,43 @@ mod tests {
     }
 
     #[test]
-    fn the_backup_opens_with_its_pin_to_the_svr_key() {
+    fn a_restore_asks_with_the_access_key_the_backup_was_stored_under() {
         let key = AccountEntropyPool::generate(&mut rand::rng());
         let pin = Pin::parse("1234").unwrap();
 
         let stored = backup(&pin, USERNAME, GROUP_ID, &key);
 
-        let hash = PinHash::create(b"1234", &PinHash::make_salt(USERNAME, GROUP_ID)).unwrap();
-        assert_eq!(stored.access_key, hash.access_key);
         assert_eq!(
-            hash.decode_master_key(&stored.data),
-            Some(key.derive_svr_key())
+            PinKeys::new(&pin, USERNAME, GROUP_ID).access_key(),
+            stored.access_key
         );
     }
 
     #[test]
-    fn the_backup_does_not_open_with_another_pin() {
+    fn a_restored_backup_opens_with_its_pin_to_the_svr_key() {
         let key = AccountEntropyPool::generate(&mut rand::rng());
         let pin = Pin::parse("1234").unwrap();
-
         let stored = backup(&pin, USERNAME, GROUP_ID, &key);
 
-        let other = PinHash::create(b"4321", &PinHash::make_salt(USERNAME, GROUP_ID)).unwrap();
-        assert_eq!(other.decode_master_key(&stored.data), None);
+        let opened = PinKeys::new(&pin, USERNAME, GROUP_ID).open(&stored.data);
+
+        assert_eq!(opened, Some(key.derive_svr_key()));
+    }
+
+    #[test]
+    fn a_restored_backup_does_not_open_with_another_pin() {
+        let key = AccountEntropyPool::generate(&mut rand::rng());
+        let stored = backup(&Pin::parse("1234").unwrap(), USERNAME, GROUP_ID, &key);
+
+        let other = PinKeys::new(&Pin::parse("4321").unwrap(), USERNAME, GROUP_ID);
+
+        assert_eq!(other.open(&stored.data), None);
+    }
+
+    #[test]
+    fn restored_data_of_another_size_does_not_open() {
+        let pin = Pin::parse("1234").unwrap();
+
+        assert_eq!(PinKeys::new(&pin, USERNAME, GROUP_ID).open(&[0; 32]), None);
     }
 }
