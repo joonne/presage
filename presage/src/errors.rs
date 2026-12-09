@@ -57,6 +57,8 @@ pub enum Error<S: std::error::Error> {
     RelinkNecessary,
     #[error("missing key {0} in config DB")]
     MissingKeyError(Cow<'static, str>),
+    #[error("other devices kept writing to the Storage Service")]
+    StorageConflict,
     #[error("message pipe not started, you need to start receiving messages before you can send anything back")]
     MessagePipeNotStarted,
     #[error("receiving pipe was interrupted")]

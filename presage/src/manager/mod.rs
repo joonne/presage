@@ -16,7 +16,7 @@ pub use self::confirmation::{Confirmation, Verified};
 pub use self::linking::Linking;
 pub use self::registered::{Registered, RegistrationData, RegistrationType};
 pub use self::registration::{Registration, RegistrationOptions};
-pub use self::storage::{open_items, storage_key, StorageContents};
+pub use self::storage::{next_write, open_items, storage_key, StorageContents, StorageUpdate};
 #[cfg(feature = "cdsi")]
 pub use self::svr2::{restore_svr_key, RestoreError};
 

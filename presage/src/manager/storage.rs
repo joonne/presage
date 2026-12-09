@@ -5,11 +5,14 @@ use libsignal_service::configuration::Endpoint;
 use libsignal_service::libsignal_account_keys::AccountEntropyPool;
 use libsignal_service::master_key::{MasterKey, StorageServiceKey};
 use libsignal_service::prelude::ProtobufMessage;
+use libsignal_service::proto::manifest_record::{identifier::Type, Identifier};
 use libsignal_service::proto::{
-    ManifestRecord, ReadOperation, StorageItems, StorageManifest, StorageRecord,
+    storage_record, ManifestRecord, ReadOperation, StorageItems, StorageManifest, StorageRecord,
+    WriteOperation,
 };
 use libsignal_service::push_service::{HttpAuth, HttpAuthOverride, PushService, ServiceError};
 use libsignal_service::{StorageService, StorageServiceError};
+use rand::{CryptoRng, Rng};
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 
@@ -19,6 +22,8 @@ use crate::Error;
 
 /// Items read in one request, as Signal's apps read them.
 const READ_CHUNK: usize = 100;
+/// Writes tried before giving up on others writing in between.
+const WRITE_ATTEMPTS: usize = 3;
 
 /// The Storage Service's contents: the manifest listing every record, and
 /// the records, each under its id.
@@ -28,25 +33,119 @@ pub struct StorageContents {
     pub records: Vec<(Vec<u8>, StorageRecord)>,
 }
 
+/// A change to the Storage Service: records to add, and the ids of records
+/// to remove. A changed record is removed and added again under a new id.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StorageUpdate {
+    pub insert: Vec<StorageRecord>,
+    pub delete: Vec<Vec<u8>>,
+}
+
+impl StorageUpdate {
+    pub fn is_empty(&self) -> bool {
+        self.insert.is_empty() && self.delete.is_empty()
+    }
+}
+
 impl<S: Store> Manager<S, Registered> {
     /// Reads the account's Storage Service; `None` while nothing was ever
     /// written to it.
     pub async fn read_storage(&self) -> Result<Option<StorageContents>, Error<S::Error>> {
-        let key = account_storage_key(&self.store).await?;
-        let client = StorageClient::new(self.state.identified_push_service(), key).await?;
-        let Some(manifest) = client.manifest().await? else {
-            return Ok(None);
-        };
-        let ids: Vec<Vec<u8>> = manifest
-            .identifiers
-            .iter()
-            .map(|id| id.raw.clone())
-            .collect();
-        let mut records = Vec::with_capacity(ids.len());
-        for chunk in ids.chunks(READ_CHUNK) {
-            records.extend(client.read(chunk, &manifest.record_ikm).await?);
+        let client = self.storage_client().await?;
+        Ok(client.contents().await?)
+    }
+
+    /// Writes the change `change` makes to the current contents, if any. If
+    /// another device writes in between, reads again and asks `change` anew.
+    /// Returns whether anything was written.
+    pub async fn update_storage(
+        &self,
+        change: impl Fn(Option<&StorageContents>) -> StorageUpdate,
+    ) -> Result<bool, Error<S::Error>> {
+        let client = self.storage_client().await?;
+        for _ in 0..WRITE_ATTEMPTS {
+            let current = client.contents().await?;
+            let update = change(current.as_ref());
+            if update.is_empty() {
+                return Ok(false);
+            }
+            let write = next_write(
+                &mut rand::rng(),
+                &client.key,
+                current.as_ref().map(|contents| &contents.manifest),
+                &update,
+            );
+            if client.write(write).await? {
+                return Ok(true);
+            }
         }
-        Ok(Some(StorageContents { manifest, records }))
+        Err(Error::StorageConflict)
+    }
+
+    async fn storage_client(&self) -> Result<StorageClient, Error<S::Error>> {
+        let key = account_storage_key(&self.store).await?;
+        Ok(StorageClient::new(self.state.identified_push_service(), key).await?)
+    }
+}
+
+/// The write that applies `update` to the `current` manifest: the next
+/// version, listing the records kept and added. The first write starts at
+/// version 1 with a new key for its records.
+pub fn next_write<R: Rng + CryptoRng>(
+    rng: &mut R,
+    key: &StorageServiceKey,
+    current: Option<&ManifestRecord>,
+    update: &StorageUpdate,
+) -> WriteOperation {
+    let record_ikm = match current {
+        Some(manifest) => manifest.record_ikm.clone(),
+        None => rng.random::<[u8; 32]>().to_vec(),
+    };
+    let added: Vec<(Vec<u8>, &StorageRecord)> = update
+        .insert
+        .iter()
+        .map(|record| (rng.random::<[u8; 16]>().to_vec(), record))
+        .collect();
+    let identifiers = current
+        .into_iter()
+        .flat_map(|manifest| manifest.identifiers.iter().cloned())
+        .filter(|id| !update.delete.contains(&id.raw))
+        .chain(added.iter().map(|(raw, record)| Identifier {
+            raw: raw.clone(),
+            r#type: record_type(record).into(),
+        }))
+        .collect();
+    let manifest = ManifestRecord {
+        version: current.map_or(0, |manifest| manifest.version) + 1,
+        source_device: current.map_or(0, |manifest| manifest.source_device),
+        identifiers,
+        record_ikm,
+    };
+    WriteOperation {
+        manifest: Some(StorageService::encrypt_manifest(key, &manifest)),
+        insert_item: added
+            .into_iter()
+            .map(|(raw, record)| {
+                StorageService::encrypt_item(key, raw, record, Some(&manifest.record_ikm))
+            })
+            .collect(),
+        delete_key: update.delete.clone(),
+        clear_all: false,
+    }
+}
+
+/// The manifest's type for a record.
+fn record_type(record: &StorageRecord) -> Type {
+    match record.record {
+        Some(storage_record::Record::Contact(_)) => Type::Contact,
+        Some(storage_record::Record::GroupV1(_)) => Type::Groupv1,
+        Some(storage_record::Record::GroupV2(_)) => Type::Groupv2,
+        Some(storage_record::Record::Account(_)) => Type::Account,
+        Some(storage_record::Record::StoryDistributionList(_)) => Type::StoryDistributionList,
+        Some(storage_record::Record::CallLink(_)) => Type::CallLink,
+        Some(storage_record::Record::ChatFolder(_)) => Type::ChatFolder,
+        Some(storage_record::Record::NotificationProfile(_)) => Type::NotificationProfile,
+        None => Type::Unknown,
     }
 }
 
@@ -124,6 +223,44 @@ impl StorageClient {
         })
     }
 
+    /// The manifest and every record, or `None` while there is no manifest.
+    async fn contents(&self) -> Result<Option<StorageContents>, StorageServiceError> {
+        let Some(manifest) = self.manifest().await? else {
+            return Ok(None);
+        };
+        let ids: Vec<Vec<u8>> = manifest
+            .identifiers
+            .iter()
+            .map(|id| id.raw.clone())
+            .collect();
+        let mut records = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(READ_CHUNK) {
+            records.extend(self.read(chunk, &manifest.record_ikm).await?);
+        }
+        Ok(Some(StorageContents { manifest, records }))
+    }
+
+    /// Sends `write`; `false` if another device wrote a newer version first.
+    async fn write(&self, write: WriteOperation) -> Result<bool, StorageServiceError> {
+        let response = self
+            .service
+            .request(
+                Method::PUT,
+                Endpoint::storage("/v1/storage"),
+                HttpAuthOverride::Identified(self.auth.clone()),
+            )?
+            .header(reqwest::header::CONTENT_TYPE, "application/x-protobuf")
+            .body(write.encode_to_vec())
+            .send()
+            .await
+            .map_err(ServiceError::from)?;
+        if response.status() == StatusCode::CONFLICT {
+            return Ok(false);
+        }
+        response.error_for_status().map_err(ServiceError::from)?;
+        Ok(true)
+    }
+
     /// The manifest, or `None` while there is none.
     async fn manifest(&self) -> Result<Option<ManifestRecord>, StorageServiceError> {
         let response = self
@@ -189,7 +326,10 @@ mod tests {
     use libsignal_service::proto::{storage_record, GroupV2Record, StorageItems, StorageRecord};
     use libsignal_service::StorageService;
 
-    use super::{open_items, storage_key};
+    use libsignal_service::proto::manifest_record::{identifier::Type, Identifier};
+    use libsignal_service::proto::{ContactRecord, ManifestRecord};
+
+    use super::{next_write, open_items, storage_key, StorageUpdate};
 
     fn master_key(byte: u8) -> MasterKey {
         MasterKey { inner: [byte; 32] }
@@ -276,5 +416,95 @@ mod tests {
         };
 
         assert!(open_items(&key, &items, None).is_err());
+    }
+
+    fn contact() -> StorageRecord {
+        StorageRecord {
+            record: Some(storage_record::Record::Contact(ContactRecord::default())),
+        }
+    }
+
+    fn identifier(raw: u8, kind: Type) -> Identifier {
+        Identifier {
+            raw: vec![raw; 16],
+            r#type: kind.into(),
+        }
+    }
+
+    #[test]
+    fn a_first_write_starts_at_version_one_with_its_records() {
+        let key = StorageServiceKey::from_master_key(&master_key(1));
+        let update = StorageUpdate {
+            insert: vec![group(1)],
+            delete: vec![],
+        };
+
+        let write = next_write(&mut rand::rng(), &key, None, &update);
+
+        let manifest =
+            StorageService::decrypt_manifest(&key, write.manifest.as_ref().unwrap()).unwrap();
+        assert_eq!(manifest.version, 1);
+        assert_eq!(manifest.record_ikm.len(), 32);
+        assert_eq!(manifest.identifiers.len(), 1);
+        assert_eq!(manifest.identifiers[0].r#type(), Type::Groupv2);
+        assert_eq!(write.insert_item[0].key, manifest.identifiers[0].raw);
+        let items = StorageItems {
+            items: write.insert_item,
+        };
+        assert_eq!(
+            open_items(&key, &items, Some(&manifest.record_ikm)).unwrap(),
+            vec![(manifest.identifiers[0].raw.clone(), group(1))]
+        );
+        assert!(write.delete_key.is_empty());
+    }
+
+    #[test]
+    fn a_write_follows_the_current_version_and_keeps_the_other_records() {
+        let key = StorageServiceKey::from_master_key(&master_key(1));
+        let current = ManifestRecord {
+            version: 5,
+            source_device: 1,
+            identifiers: vec![identifier(1, Type::Contact), identifier(2, Type::Groupv2)],
+            record_ikm: vec![9; 32],
+        };
+        let update = StorageUpdate {
+            insert: vec![contact()],
+            delete: vec![vec![2; 16]],
+        };
+
+        let write = next_write(&mut rand::rng(), &key, Some(&current), &update);
+
+        let manifest =
+            StorageService::decrypt_manifest(&key, write.manifest.as_ref().unwrap()).unwrap();
+        assert_eq!(manifest.version, 6);
+        assert_eq!(manifest.record_ikm, vec![9; 32]);
+        assert_eq!(manifest.identifiers[0], identifier(1, Type::Contact));
+        assert_eq!(manifest.identifiers.len(), 2);
+        assert_eq!(manifest.identifiers[1].r#type(), Type::Contact);
+        assert_eq!(write.delete_key, vec![vec![2; 16]]);
+    }
+
+    #[test]
+    fn new_records_get_fresh_ids() {
+        let key = StorageServiceKey::from_master_key(&master_key(1));
+        let update = StorageUpdate {
+            insert: vec![group(1), group(2)],
+            delete: vec![],
+        };
+
+        let write = next_write(&mut rand::rng(), &key, None, &update);
+
+        assert_eq!(write.insert_item[0].key.len(), 16);
+        assert_ne!(write.insert_item[0].key, write.insert_item[1].key);
+    }
+
+    #[test]
+    fn an_update_without_changes_is_empty() {
+        assert!(StorageUpdate::default().is_empty());
+        assert!(!StorageUpdate {
+            insert: vec![group(1)],
+            delete: vec![]
+        }
+        .is_empty());
     }
 }
