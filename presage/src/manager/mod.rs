@@ -4,6 +4,7 @@ mod confirmation;
 mod linking;
 mod registered;
 mod registration;
+mod registration_lock;
 mod settings;
 #[cfg(feature = "cdsi")]
 mod svr2;

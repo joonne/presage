@@ -2625,7 +2625,18 @@ async fn set_account_attributes<S: Store>(
     data: &RegistrationData,
 ) -> Result<(), Error<S::Error>> {
     trace!("setting account attributes");
+    account_manager
+        .set_account_attributes(current_account_attributes(store, data).await?)
+        .await?;
+    trace!("done setting account attributes");
+    Ok(())
+}
 
+/// The account attributes as the store has them now.
+pub(super) async fn current_account_attributes<S: Store>(
+    store: &S,
+    data: &RegistrationData,
+) -> Result<AccountAttributes, Error<S::Error>> {
     let pni_registration_id = data.pni_registration_id.ok_or(Error::RelinkNecessary)?;
 
     let name = if let Some(device_name) = data.device_name() {
@@ -2652,19 +2663,14 @@ async fn set_account_attributes<S: Store>(
         None => None,
     };
 
-    account_manager
-        .set_account_attributes(account_attributes(
-            data.registration_id,
-            pni_registration_id,
-            &data.profile_key,
-            name,
-            account_entropy_pool.as_ref(),
-            store.registration_lock().await?,
-        ))
-        .await?;
-
-    trace!("done setting account attributes");
-    Ok(())
+    Ok(account_attributes(
+        data.registration_id,
+        pni_registration_id,
+        &data.profile_key,
+        name,
+        account_entropy_pool.as_ref(),
+        store.registration_lock().await?,
+    ))
 }
 
 async fn register_pre_keys<S: Store>(

@@ -4,8 +4,15 @@
 use libsignal_service::libsignal_account_keys::{AccountEntropyPool, PinHash};
 
 /// A PIN of at least four digits, as typed with surrounding spaces removed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Pin(String);
+
+/// Keeps the PIN out of logs.
+impl std::fmt::Debug for Pin {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Pin(..)")
+    }
+}
 
 /// What SVR2 stores for the account: the account's SVR key encrypted with
 /// the PIN, reachable only with the PIN's access key.
@@ -51,6 +58,13 @@ mod tests {
     #[test]
     fn four_digits_are_a_pin() {
         assert!(Pin::parse("1234").is_some());
+    }
+
+    #[test]
+    fn a_pin_does_not_show_in_debug_output() {
+        let pin = Pin::parse("2580").unwrap();
+
+        assert!(!format!("{pin:?}").contains("2580"));
     }
 
     #[test]
