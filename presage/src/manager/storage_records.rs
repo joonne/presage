@@ -1,11 +1,17 @@
 //! What this device keeps in the Storage Service: a record per group and
 //! Signal contact, and the account's, merged into what is already there.
 
-use libsignal_service::prelude::phonenumber::Mode;
+use libsignal_service::master_key::{MasterKey, StorageServiceKey};
+use libsignal_service::prelude::phonenumber::{self, Mode};
+use libsignal_service::prelude::Uuid;
 use libsignal_service::profile_name::ProfileName;
 use libsignal_service::proto::storage_record::Record;
 use libsignal_service::proto::{AccountRecord, ContactRecord, GroupV2Record, StorageRecord};
+use libsignal_service::protocol::ServiceId;
+use libsignal_service::zkgroup::GroupMasterKeyBytes;
+use tracing::warn;
 
+use super::registered::save_unknown_group;
 use super::storage::{StorageContents, StorageUpdate};
 use super::{Manager, Registered};
 use crate::model::contacts::Contact;
@@ -20,6 +26,36 @@ impl<S: Store> Manager<S, Registered> {
         let wanted = self.storage_records().await?;
         self.update_storage(|current| storage_update(current, &wanted))
             .await
+    }
+
+    /// After a re-registration with the PIN, brings back the groups and
+    /// contacts the Storage Service holds under the `master_key` the PIN
+    /// restored. A group that cannot be fetched is skipped; a stored contact
+    /// is kept as it is. Returns what was read, to write again under a new key.
+    pub async fn restore_from_storage(
+        &mut self,
+        master_key: &[u8; 32],
+    ) -> Result<Option<StorageContents>, Error<S::Error>> {
+        let key = StorageServiceKey::from_master_key(&MasterKey { inner: *master_key });
+        let Some(contents) = self.read_storage_under(key).await? else {
+            return Ok(None);
+        };
+        let mut groups_manager = Box::pin(self.groups_manager()).await?;
+        for master_key in restored_groups(&contents.records) {
+            if let Err(error) =
+                save_unknown_group(&self.store, &mut groups_manager, &master_key).await
+            {
+                warn!(%error, "failed to fetch a group restored from the storage service");
+            }
+        }
+        let ours = self.registration_data().service_ids.aci;
+        for contact in restored_contacts(&contents.records, ours) {
+            let id = ServiceId::Aci(contact.uuid.into());
+            if self.store.contact_by_id(&id).await?.is_none() {
+                self.store.save_contact(&contact).await?;
+            }
+        }
+        Ok(Some(contents))
     }
 
     /// The records this device keeps in the Storage Service.
@@ -111,20 +147,64 @@ pub fn storage_update(
     update
 }
 
+/// The contacts that `records` hold for accounts other than `ours`, as
+/// Presage keeps them: account ID, number and profile key.
+pub fn restored_contacts(records: &[(Vec<u8>, StorageRecord)], ours: Uuid) -> Vec<Contact> {
+    records
+        .iter()
+        .filter_map(|(_, record)| match &record.record {
+            Some(Record::Contact(contact)) => Some(contact),
+            _ => None,
+        })
+        .filter_map(|contact| {
+            let uuid = contact_aci(contact).filter(|uuid| *uuid != ours)?;
+            Some(Contact {
+                uuid,
+                phone_number: Some(&contact.e164)
+                    .filter(|e164| !e164.is_empty())
+                    .and_then(|e164| phonenumber::parse(None, e164).ok()),
+                name: String::new(),
+                verified: Default::default(),
+                profile_key: contact.profile_key.clone(),
+                expire_timer: 0,
+                expire_timer_version: 2,
+                inbox_position: 0,
+                avatar: None,
+            })
+        })
+        .collect()
+}
+
+/// The master keys of the groups in `records`.
+pub fn restored_groups(records: &[(Vec<u8>, StorageRecord)]) -> Vec<GroupMasterKeyBytes> {
+    records
+        .iter()
+        .filter_map(|(_, record)| match &record.record {
+            Some(Record::GroupV2(group)) => group.master_key.as_slice().try_into().ok(),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A contact record's account ID, from its binary form or its text.
+fn contact_aci(contact: &ContactRecord) -> Option<Uuid> {
+    Uuid::from_slice(&contact.aci_binary)
+        .ok()
+        .or_else(|| Uuid::parse_str(&contact.aci).ok())
+}
+
 /// What a record is about, to find it among those already there.
 #[derive(PartialEq)]
 enum Identity {
     Group(Vec<u8>),
-    Contact(String),
+    Contact(Uuid),
     Account,
 }
 
 fn identity(record: &StorageRecord) -> Option<Identity> {
     match &record.record {
         Some(Record::GroupV2(group)) => Some(Identity::Group(group.master_key.clone())),
-        Some(Record::Contact(contact)) if !contact.aci.is_empty() => {
-            Some(Identity::Contact(contact.aci.to_lowercase()))
-        }
+        Some(Record::Contact(contact)) => contact_aci(contact).map(Identity::Contact),
         Some(Record::Account(_)) => Some(Identity::Account),
         _ => None,
     }
@@ -194,7 +274,10 @@ mod tests {
         StorageRecord, StoryDistributionListRecord,
     };
 
-    use super::{account_record, contact_record, group_record, storage_update};
+    use super::{
+        account_record, contact_record, group_record, restored_contacts, restored_groups,
+        storage_update,
+    };
     use crate::manager::{StorageContents, StorageUpdate};
     use crate::model::contacts::Contact;
 
@@ -208,7 +291,7 @@ mod tests {
             verified: Default::default(),
             profile_key,
             expire_timer: 0,
-            expire_timer_version: 1,
+            expire_timer_version: 2,
             inbox_position: 0,
             avatar: None,
         }
@@ -385,5 +468,94 @@ mod tests {
         let current = contents(vec![(1, contact_record(&contact(vec![5; 32])))]);
 
         assert!(storage_update(Some(&current), &[contact_record(&contact(vec![]))]).is_empty());
+    }
+
+    const OURS: Uuid = Uuid::from_u128(0x0fed_cba9_8765_4321_8fed_cba9_8765_4321);
+
+    fn records(records: Vec<StorageRecord>) -> Vec<(Vec<u8>, StorageRecord)> {
+        records
+            .into_iter()
+            .enumerate()
+            .map(|(id, record)| (vec![id as u8; 16], record))
+            .collect()
+    }
+
+    #[test]
+    fn a_contact_record_restores_the_contact() {
+        let restored =
+            restored_contacts(&records(vec![contact_record(&contact(vec![5; 32]))]), OURS);
+
+        assert_eq!(
+            restored.iter().map(contact_record).collect::<Vec<_>>(),
+            vec![contact_record(&contact(vec![5; 32]))]
+        );
+    }
+
+    // Newer apps may write only the binary form of the account ID.
+    #[test]
+    fn a_contact_with_only_a_binary_id_is_restored() {
+        let restored = restored_contacts(
+            &records(vec![record(Record::Contact(ContactRecord {
+                aci_binary: ACI.as_bytes().to_vec(),
+                ..Default::default()
+            }))]),
+            OURS,
+        );
+
+        assert_eq!(
+            restored.iter().map(|c| c.uuid).collect::<Vec<_>>(),
+            vec![ACI]
+        );
+        assert_eq!(restored[0].phone_number, None);
+    }
+
+    #[test]
+    fn records_that_are_not_someone_elses_account_restore_no_contact() {
+        let ours = Contact {
+            uuid: OURS,
+            ..contact(vec![])
+        };
+        let restored = restored_contacts(
+            &records(vec![
+                contact_record(&ours),
+                record(Record::Contact(ContactRecord {
+                    aci: "not an id".into(),
+                    ..Default::default()
+                })),
+                group_record(&[7; 32]),
+            ]),
+            OURS,
+        );
+
+        assert!(restored.is_empty());
+    }
+
+    #[test]
+    fn group_records_restore_their_keys() {
+        let restored = restored_groups(&records(vec![
+            group_record(&[7; 32]),
+            group_record(&[1; 5]),
+            contact_record(&contact(vec![])),
+        ]));
+
+        assert_eq!(restored, vec![[7; 32]]);
+    }
+
+    #[test]
+    fn a_contact_with_only_a_binary_id_is_merged_not_doubled() {
+        let current = contents(vec![(
+            1,
+            record(Record::Contact(ContactRecord {
+                aci_binary: ACI.as_bytes().to_vec(),
+                profile_key: vec![5; 32],
+                e164: "+447700900123".into(),
+                ..Default::default()
+            })),
+        )]);
+
+        let update = storage_update(Some(&current), &[contact_record(&contact(vec![5; 32]))]);
+
+        assert_eq!(update.delete, vec![vec![1; 16]]);
+        assert_eq!(update.insert, vec![contact_record(&contact(vec![5; 32]))]);
     }
 }

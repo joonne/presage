@@ -55,6 +55,15 @@ impl<S: Store> Manager<S, Registered> {
         Ok(client.contents().await?)
     }
 
+    /// Reads the Storage Service under `key` rather than the account's own.
+    pub(super) async fn read_storage_under(
+        &self,
+        key: StorageServiceKey,
+    ) -> Result<Option<StorageContents>, Error<S::Error>> {
+        let client = StorageClient::new(self.state.identified_push_service(), key).await?;
+        Ok(client.contents().await?)
+    }
+
     /// Writes the change `change` makes to the current contents, if any. If
     /// another device writes in between, reads again and asks `change` anew.
     /// Returns whether anything was written.

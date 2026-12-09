@@ -581,7 +581,7 @@ impl<S: Store> Manager<S, Registered> {
         Ok(Some(avatar))
     }
 
-    async fn groups_manager(
+    pub(super) async fn groups_manager(
         &self,
     ) -> Result<GroupsManager<InMemoryCredentialsCache>, Error<S::Error>> {
         let service_configuration = self.state.service_configuration();
@@ -2097,7 +2097,7 @@ async fn sync_groups_from_storage_service<S: Store>(
 }
 
 /// Incoming messages keep known groups current, so only unknown ones are fetched.
-async fn save_unknown_group<S: Store>(
+pub(super) async fn save_unknown_group<S: Store>(
     store: &S,
     groups_manager: &mut GroupsManager<InMemoryCredentialsCache>,
     master_key_bytes: &[u8],
