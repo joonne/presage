@@ -39,6 +39,10 @@ pub enum Error<S: std::error::Error> {
     GroupDecodingError(#[from] libsignal_service::groups_v2::GroupDecodingError),
     #[error("libsignal-service sending error: {0}")]
     MessageSenderError(Box<MessageSenderError>),
+    #[error("this account has no account key to back up")]
+    NoAccountKey,
+    #[error("secure value recovery error: {0}")]
+    Svr2(String),
     #[error("this client is already registered with Signal")]
     AlreadyRegisteredError,
     #[error("this client is not yet registered, please register or link as a secondary device")]

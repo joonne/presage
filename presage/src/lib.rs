@@ -3,6 +3,7 @@
 mod errors;
 pub mod manager;
 pub mod model;
+pub mod pin;
 mod serde;
 pub mod store;
 

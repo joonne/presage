@@ -9,7 +9,7 @@ license = "AGPL-3.0-only"
 [features]
 default = []
 # brings libsignal-net and all its dependencies
-cdsi = ["libsignal-service/cdsi", "dep:libsignal-net"]
+cdsi = ["libsignal-service/cdsi", "dep:libsignal-net", "dep:attest"]
 
 [dependencies]
 libsignal-service = { git = "https://github.com/whisperfish/libsignal-service-rs", rev = "bd40cb49a66c770c27f9f41fd3df029d068de025", default-features = false, features = [
@@ -17,6 +17,8 @@ libsignal-service = { git = "https://github.com/whisperfish/libsignal-service-rs
 ] }
 # The tag libsignal-service builds on; named for the CDSI request's types.
 libsignal-net = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.2", optional = true }
+# The SVR2 enclave's group, for the PIN's salt.
+attest = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.2", optional = true }
 
 base64 = "0.22"
 chrono = "0.4"

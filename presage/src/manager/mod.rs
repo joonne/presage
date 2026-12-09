@@ -5,6 +5,8 @@ mod linking;
 mod registered;
 mod registration;
 mod settings;
+#[cfg(feature = "cdsi")]
+mod svr2;
 
 use std::fmt;
 
