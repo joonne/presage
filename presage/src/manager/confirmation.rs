@@ -1,16 +1,17 @@
 use libsignal_service::configuration::SignalServers;
+use libsignal_service::libsignal_account_keys::SvrKey;
 use libsignal_service::prelude::phonenumber::PhoneNumber;
 use libsignal_service::protocol::IdentityKeyPair;
 use libsignal_service::provisioning::generate_registration_id;
 use libsignal_service::push_service::ServiceIds;
-use libsignal_service::websocket::account::{AccountAttributes, DeviceCapabilities};
+use libsignal_service::websocket::account::AccountAttributes;
 use libsignal_service::websocket::registration::{RegistrationMethod, VerifyAccountResponse};
 use libsignal_service::websocket::{SignalWebSocket, Unidentified};
 use libsignal_service::zkgroup::profiles::ProfileKey;
 use rand::RngCore;
 use tracing::trace;
 
-use crate::manager::registered::RegistrationData;
+use crate::manager::registered::{account_attributes, RegistrationData};
 use crate::store::Store;
 use crate::{Error, Manager};
 
@@ -38,12 +39,19 @@ impl<S: Store> Manager<S, Confirmation> {
         self,
         confirmation_code: impl AsRef<str>,
     ) -> Result<Manager<S, Registered>, Error<S::Error>> {
+        self.verify_code(confirmation_code)
+            .await?
+            .register_account(None)
+            .await
+    }
+
+    /// Submits the code received by SMS or phone call, leaving the account
+    /// to be registered.
+    pub async fn verify_code(
+        self,
+        confirmation_code: impl AsRef<str>,
+    ) -> Result<Manager<S, Verified>, Error<S::Error>> {
         trace!("confirming verification code");
-
-        let mut rng = rand::rng();
-
-        let registration_id = generate_registration_id(&mut rng);
-        let pni_registration_id = generate_registration_id(&mut rng);
 
         let Confirmation {
             signal_servers,
@@ -62,6 +70,51 @@ impl<S: Store> Manager<S, Confirmation> {
         if !session.verified {
             return Err(Error::UnverifiedRegistrationSession);
         }
+
+        Ok(Manager {
+            store: self.store,
+            state: Verified {
+                signal_servers,
+                phone_number,
+                password,
+                session_id: session.id,
+                unidentified_websocket,
+            },
+        })
+    }
+}
+
+/// Manager state once the code is verified and the account can be registered.
+#[derive(Clone)]
+pub struct Verified {
+    signal_servers: SignalServers,
+    phone_number: PhoneNumber,
+    password: String,
+    session_id: String,
+    unidentified_websocket: SignalWebSocket<Unidentified>,
+}
+
+impl<S: Store> Manager<S, Verified> {
+    /// Registers the account. A number with registration lock is refused
+    /// with [`ServiceError::Locked`](libsignal_service::push_service::ServiceError::Locked),
+    /// which carries the SVR2 login to restore the SVR key with; try again
+    /// with that key. The registration is saved only once Signal accepts it.
+    pub async fn register_account(
+        &self,
+        svr_key: Option<&[u8; 32]>,
+    ) -> Result<Manager<S, Registered>, Error<S::Error>> {
+        let mut rng = rand::rng();
+
+        let registration_id = generate_registration_id(&mut rng);
+        let pni_registration_id = generate_registration_id(&mut rng);
+
+        let Verified {
+            signal_servers,
+            phone_number,
+            password,
+            session_id,
+            mut unidentified_websocket,
+        } = self.state.clone();
 
         // generate a 32 bytes profile key
         let mut profile_key = [0u8; 32];
@@ -86,29 +139,14 @@ impl<S: Store> Manager<S, Confirmation> {
         } = unidentified_websocket
             .register_account(
                 &mut rng,
-                RegistrationMethod::SessionId(&session.id),
+                RegistrationMethod::SessionId(&session_id),
                 None, // No GCM token
-                AccountAttributes {
-                    fetches_messages: true,
+                registration_attributes(
                     registration_id,
                     pni_registration_id,
-                    name: None,
-                    registration_lock: None,
-                    unidentified_access_key: Some(profile_key.derive_access_key().to_vec()),
-                    unrestricted_unidentified_access: false, // TODO: make this configurable?
-                    capabilities: Some(DeviceCapabilities {
-                        storage: true,
-                        transfer: false,
-                        attachment_backfill: false,
-                        spqr: true,
-                        profiles_v2: false,
-                        username_change_sync_message: true,
-                    }),
-                    discoverable_by_phone_number: true,
-                    recovery_password: None,
-                    video: false,
-                    voice: false,
-                },
+                    &profile_key,
+                    svr_key,
+                ),
                 &mut self.store.aci_protocol_store(),
                 &mut self.store.pni_protocol_store(),
                 skip_device_transfer,
@@ -118,7 +156,7 @@ impl<S: Store> Manager<S, Confirmation> {
             .await?;
 
         let mut manager = Manager {
-            store: self.store,
+            store: self.store.clone(),
             state: Registered::with_data(RegistrationData {
                 signal_servers,
                 device_name: None,
@@ -141,5 +179,57 @@ impl<S: Store> Manager<S, Confirmation> {
         trace!("confirmed! (and registered)");
 
         Ok(manager)
+    }
+}
+
+/// The attributes a new primary device registers with. With the SVR key
+/// restored under the account's PIN they carry its registration lock.
+fn registration_attributes(
+    registration_id: u32,
+    pni_registration_id: u32,
+    profile_key: &ProfileKey,
+    svr_key: Option<&[u8; 32]>,
+) -> AccountAttributes {
+    AccountAttributes {
+        registration_lock: svr_key
+            .map(|key| hex::encode(SvrKey::new(*key).derive_registration_lock())),
+        ..account_attributes(
+            registration_id,
+            pni_registration_id,
+            profile_key,
+            None,
+            None,
+            false,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use libsignal_service::libsignal_account_keys::AccountEntropyPool;
+    use libsignal_service::zkgroup::profiles::ProfileKey;
+
+    use super::registration_attributes;
+    use crate::manager::registered::account_attributes;
+
+    #[test]
+    fn a_registration_without_a_restored_key_sends_no_registration_lock() {
+        let attributes = registration_attributes(1, 2, &ProfileKey::create([3; 32]), None);
+
+        assert_eq!(attributes.registration_lock, None);
+    }
+
+    /// The lock a PIN set on the account is the one a re-registration
+    /// with the key restored under that PIN sends.
+    #[test]
+    fn a_registration_with_a_restored_key_sends_the_lock_its_pin_set() {
+        let key = AccountEntropyPool::generate(&mut rand::rng());
+        let profile_key = ProfileKey::create([3; 32]);
+        let set = account_attributes(1, 2, &profile_key, None, Some(&key), true);
+
+        let attributes = registration_attributes(1, 2, &profile_key, Some(&key.derive_svr_key()));
+
+        assert!(attributes.registration_lock.is_some());
+        assert_eq!(attributes.registration_lock, set.registration_lock);
     }
 }

@@ -11,7 +11,7 @@ mod svr2;
 
 use std::fmt;
 
-pub use self::confirmation::Confirmation;
+pub use self::confirmation::{Confirmation, Verified};
 pub use self::linking::Linking;
 pub use self::registered::{Registered, RegistrationData, RegistrationType};
 pub use self::registration::{Registration, RegistrationOptions};

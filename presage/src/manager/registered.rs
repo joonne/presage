@@ -2582,7 +2582,7 @@ async fn upsert_contact_from_profile<S: Store>(
 
 /// The account attributes this device gives Signal. With the account key,
 /// they carry the recovery password derived from it.
-fn account_attributes(
+pub(super) fn account_attributes(
     registration_id: u32,
     pni_registration_id: u32,
     profile_key: &ProfileKey,
