@@ -74,7 +74,6 @@ use crate::model::settings::Settings;
 use crate::serde::serde_profile_key;
 use crate::store::{ContentsStore, Sticker, StickerPack, StickerPackManifest, Store, Thread};
 use crate::{model::groups::Group, AvatarBytes, Error, Manager};
-use libsignal_service::master_key::StorageServiceKey;
 use libsignal_service::proto::{manifest_record, storage_record};
 use libsignal_service::StorageService;
 
@@ -2058,11 +2057,7 @@ async fn sync_groups_from_storage_service<S: Store>(
 ) -> Result<(), Error<S::Error>> {
     const READ_CHUNK: usize = 100;
 
-    let master_key = store
-        .fetch_master_key()
-        .await?
-        .ok_or(Error::MissingKeyError("master_key".into()))?;
-    let storage_key = StorageServiceKey::from_master_key(&master_key);
+    let storage_key = super::storage::account_storage_key(store).await?;
     let storage = StorageService::new(push_service, storage_key).await?;
 
     let manifest = storage.manifest().await?;

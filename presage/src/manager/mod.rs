@@ -6,6 +6,7 @@ mod registered;
 mod registration;
 mod registration_lock;
 mod settings;
+mod storage;
 #[cfg(feature = "cdsi")]
 mod svr2;
 
@@ -15,6 +16,7 @@ pub use self::confirmation::{Confirmation, Verified};
 pub use self::linking::Linking;
 pub use self::registered::{Registered, RegistrationData, RegistrationType};
 pub use self::registration::{Registration, RegistrationOptions};
+pub use self::storage::{open_items, storage_key, StorageContents};
 #[cfg(feature = "cdsi")]
 pub use self::svr2::{restore_svr_key, RestoreError};
 
