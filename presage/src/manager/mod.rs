@@ -5,6 +5,7 @@ mod linking;
 mod registered;
 mod registration;
 mod registration_lock;
+pub use self::registration_lock::{removing_pin, PinRemovalError};
 mod settings;
 mod storage;
 mod storage_records;

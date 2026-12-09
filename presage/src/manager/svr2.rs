@@ -10,7 +10,7 @@ use libsignal_net::infra::utils::no_network_change_events;
 use libsignal_net::infra::ws::attested::AttestedConnection;
 use libsignal_net::infra::EnableDomainFronting;
 use libsignal_net::svr::SvrConnection;
-use libsignal_net::svr2::ops::do_restore;
+use libsignal_net::svr2::ops::{do_delete, do_restore};
 use libsignal_net::svr2::{BackupSession, Error as Svr2Error};
 use libsignal_service::configuration::{Endpoint, SignalServers};
 use libsignal_service::prelude::ServiceError;
@@ -61,6 +61,14 @@ impl<S: Store> Manager<S, Registered> {
             .finish(Box::pin(connect(&env, &auth)))
             .await
             .map_err(svr2_error)
+    }
+
+    /// Deletes the backup of the account key at SVR2, whatever its PIN.
+    pub async fn delete_pin_backup(&self) -> Result<(), Error<S::Error>> {
+        let auth = self.svr2_auth().await?;
+        let env: Env<'static> = self.state.data.signal_servers.into();
+        let mut connection = connect(&env, &auth).await.map_err(svr2_error)?;
+        do_delete(&mut connection).await.map_err(svr2_error)
     }
 
     async fn svr2_auth(&self) -> Result<Auth, Error<S::Error>> {
