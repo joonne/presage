@@ -64,6 +64,23 @@ impl<S: Store> Manager<S, Registered> {
         Ok(client.contents().await?)
     }
 
+    /// Replaces everything in the Storage Service with `records`, written
+    /// under the account's key after the `version` there now. Fails with
+    /// [Error::StorageConflict] if another device wrote in between.
+    pub(super) async fn replace_storage(
+        &self,
+        version: u64,
+        records: &[StorageRecord],
+    ) -> Result<(), Error<S::Error>> {
+        let client = self.storage_client().await?;
+        let write = replacing_write(&mut rand::rng(), &client.key, version, records);
+        if client.write(write).await? {
+            Ok(())
+        } else {
+            Err(Error::StorageConflict)
+        }
+    }
+
     /// Writes the change `change` makes to the current contents, if any. If
     /// another device writes in between, reads again and asks `change` anew.
     /// Returns whether anything was written.
@@ -140,6 +157,30 @@ pub fn next_write<R: Rng + CryptoRng>(
             .collect(),
         delete_key: update.delete.clone(),
         clear_all: false,
+    }
+}
+
+/// The write that replaces everything stored with `records`, after the
+/// `version` there now: under a new key, nothing there could be kept.
+pub fn replacing_write<R: Rng + CryptoRng>(
+    rng: &mut R,
+    key: &StorageServiceKey,
+    version: u64,
+    records: &[StorageRecord],
+) -> WriteOperation {
+    let start = ManifestRecord {
+        version,
+        source_device: 0,
+        identifiers: vec![],
+        record_ikm: rng.random::<[u8; 32]>().to_vec(),
+    };
+    let update = StorageUpdate {
+        insert: records.to_vec(),
+        delete: vec![],
+    };
+    WriteOperation {
+        clear_all: true,
+        ..next_write(rng, key, Some(&start), &update)
     }
 }
 
@@ -338,7 +379,7 @@ mod tests {
     use libsignal_service::proto::manifest_record::{identifier::Type, Identifier};
     use libsignal_service::proto::{ContactRecord, ManifestRecord};
 
-    use super::{next_write, open_items, storage_key, StorageUpdate};
+    use super::{next_write, open_items, replacing_write, storage_key, StorageUpdate};
 
     fn master_key(byte: u8) -> MasterKey {
         MasterKey { inner: [byte; 32] }
@@ -515,5 +556,29 @@ mod tests {
             delete: vec![]
         }
         .is_empty());
+    }
+
+    // A new key cannot open the records under the old one: all are written anew.
+    #[test]
+    fn a_replacing_write_clears_all_and_follows_the_version() {
+        let key = StorageServiceKey::from_master_key(&master_key(2));
+
+        let write = replacing_write(&mut rand::rng(), &key, 7, &[group(1), group(2)]);
+
+        assert!(write.clear_all);
+        assert!(write.delete_key.is_empty());
+        let manifest =
+            StorageService::decrypt_manifest(&key, write.manifest.as_ref().unwrap()).unwrap();
+        assert_eq!(manifest.version, 8);
+        assert_eq!(manifest.identifiers.len(), 2);
+        let items = StorageItems {
+            items: write.insert_item,
+        };
+        let opened: Vec<StorageRecord> = open_items(&key, &items, Some(&manifest.record_ikm))
+            .unwrap()
+            .into_iter()
+            .map(|(_, record)| record)
+            .collect();
+        assert_eq!(opened, vec![group(1), group(2)]);
     }
 }

@@ -58,6 +58,23 @@ impl<S: Store> Manager<S, Registered> {
         Ok(Some(contents))
     }
 
+    /// After a re-registration gave the account a new key, writes the
+    /// `previous` contents restore_from_storage read, merged with what this
+    /// device knows, again under the new key.
+    pub async fn rewrite_storage(
+        &self,
+        previous: Option<&StorageContents>,
+    ) -> Result<(), Error<S::Error>> {
+        let wanted = self.storage_records().await?;
+        match previous {
+            Some(previous) => {
+                self.replace_storage(previous.manifest.version, &rewritten(previous, &wanted))
+                    .await
+            }
+            None => self.sync_storage().await.map(|_| ()),
+        }
+    }
+
     /// The records this device keeps in the Storage Service.
     async fn storage_records(&self) -> Result<Vec<StorageRecord>, Error<S::Error>> {
         let data = self.registration_data();
@@ -193,6 +210,19 @@ fn contact_aci(contact: &ContactRecord) -> Option<Uuid> {
         .or_else(|| Uuid::parse_str(&contact.aci).ok())
 }
 
+/// Every `previous` record, those `wanted` merged in, and the `wanted` ones
+/// new to it.
+pub fn rewritten(previous: &StorageContents, wanted: &[StorageRecord]) -> Vec<StorageRecord> {
+    let update = storage_update(Some(previous), wanted);
+    previous
+        .records
+        .iter()
+        .filter(|(id, _)| !update.delete.contains(id))
+        .map(|(_, record)| record.clone())
+        .chain(update.insert)
+        .collect()
+}
+
 /// What a record is about, to find it among those already there.
 #[derive(PartialEq)]
 enum Identity {
@@ -276,7 +306,7 @@ mod tests {
 
     use super::{
         account_record, contact_record, group_record, restored_contacts, restored_groups,
-        storage_update,
+        rewritten, storage_update,
     };
     use crate::manager::{StorageContents, StorageUpdate};
     use crate::model::contacts::Contact;
@@ -557,5 +587,33 @@ mod tests {
 
         assert_eq!(update.delete, vec![vec![1; 16]]);
         assert_eq!(update.insert, vec![contact_record(&contact(vec![5; 32]))]);
+    }
+
+    #[test]
+    fn a_rewrite_keeps_every_record_merged_with_ours_and_adds_new_ones() {
+        let story = record(Record::StoryDistributionList(
+            StoryDistributionListRecord::default(),
+        ));
+        let previous = contents(vec![
+            (1, story.clone()),
+            (2, contact_record(&contact(vec![5; 32]))),
+        ]);
+
+        let records = rewritten(
+            &previous,
+            &[
+                contact_record(&contact(vec![6; 32])),
+                group_record(&[7; 32]),
+            ],
+        );
+
+        assert_eq!(
+            records,
+            vec![
+                story,
+                contact_record(&contact(vec![6; 32])),
+                group_record(&[7; 32]),
+            ]
+        );
     }
 }
