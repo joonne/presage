@@ -7,6 +7,7 @@ mod registration;
 mod registration_lock;
 mod settings;
 mod storage;
+mod storage_records;
 #[cfg(feature = "cdsi")]
 mod svr2;
 
