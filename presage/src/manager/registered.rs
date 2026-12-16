@@ -1781,6 +1781,16 @@ impl<S: Store> Manager<S, Registered> {
         Ok(())
     }
 
+    /// Tells our other devices, if we have any, what this one did: for example that the user
+    /// read messages here (`SyncMessage::read`). Nothing is stored.
+    pub async fn send_sync_message(&mut self, sync: SyncMessage) -> Result<(), Error<S::Error>> {
+        self.new_message_sender()
+            .await?
+            .send_sync_message(sync)
+            .await?;
+        Ok(())
+    }
+
     /// Records a finished call in the thread with the peer of `event` and tells our other
     /// devices about it, so their call logs agree. Returns the stored content.
     pub async fn send_call_event(
