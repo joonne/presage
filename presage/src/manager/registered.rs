@@ -1276,7 +1276,6 @@ impl<S: Store> Manager<S, Registered> {
         let mut sender = self.new_message_sender().await?;
         let recipient = recipient.into();
 
-        let online_only = false;
         // TODO: Populate this flag based on the recipient information
         //
         // Issue <https://github.com/whisperfish/presage/issues/252>
@@ -1285,6 +1284,7 @@ impl<S: Store> Manager<S, Registered> {
         let include_pni_signature = true;
         let thread = Thread::Contact(recipient);
         let mut content_body: ContentBody = message.into();
+        let online_only = online_only(&content_body);
 
         self.restore_thread_timer(&thread, &mut content_body).await;
         self.fetch_link_previews(&mut content_body).await;
@@ -1501,9 +1501,13 @@ impl<S: Store> Manager<S, Registered> {
             ));
         }
 
-        let online_only = false;
         let results = sender
-            .send_message_to_group(recipients, content_body.clone(), timestamp, online_only)
+            .send_message_to_group(
+                recipients,
+                content_body.clone(),
+                timestamp,
+                online_only(&content_body),
+            )
             .await;
 
         // TODO: Handle the NotFound error in the future by removing all sessions to this UUID and marking it as unregistered, not sending any messages to this contact anymore.
@@ -2058,6 +2062,12 @@ fn ensure_data_message_timestamp(content_body: &mut ContentBody, timestamp: u64)
         }
         _ => (),
     }
+}
+
+/// Whether the message is only for devices online now, as Signal's apps send typing: the
+/// server keeps none of it for later, when it would be stale.
+fn online_only(content_body: &ContentBody) -> bool {
+    matches!(content_body, ContentBody::TypingMessage(_))
 }
 
 async fn sync_groups_from_storage_service<S: Store>(
@@ -2739,7 +2749,22 @@ mod tests {
     use libsignal_service::libsignal_account_keys::{AccountEntropyPool, SvrKey};
     use libsignal_service::zkgroup::profiles::ProfileKey;
 
-    use super::{acceptance, account_attributes};
+    use super::{acceptance, account_attributes, online_only};
+    use libsignal_service::content::{ContentBody, DataMessage, TypingMessage};
+
+    #[test]
+    fn typing_is_only_for_devices_online_now() {
+        assert!(online_only(&ContentBody::TypingMessage(
+            TypingMessage::default()
+        )));
+    }
+
+    #[test]
+    fn a_message_waits_for_devices_offline() {
+        assert!(!online_only(&ContentBody::DataMessage(
+            DataMessage::default()
+        )));
+    }
 
     #[test]
     fn without_an_account_key_there_is_no_recovery_password() {
