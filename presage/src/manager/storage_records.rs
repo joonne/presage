@@ -3,7 +3,7 @@
 
 use libsignal_service::master_key::{MasterKey, StorageServiceKey};
 use libsignal_service::prelude::phonenumber::{self, Mode};
-use libsignal_service::prelude::Uuid;
+use libsignal_service::prelude::{ProfileKey, Uuid};
 use libsignal_service::profile_name::ProfileName;
 use libsignal_service::proto::storage_record::Record;
 use libsignal_service::proto::{AccountRecord, ContactRecord, GroupV2Record, StorageRecord};
@@ -48,14 +48,43 @@ impl<S: Store> Manager<S, Registered> {
                 warn!(%error, "failed to fetch a group restored from the storage service");
             }
         }
+        self.save_restored_contacts(&contents.records).await?;
+        Ok(Some(contents))
+    }
+
+    /// Brings in the contacts the account's Storage Service holds, with
+    /// their profile keys: a linked device learns the keys there, not from
+    /// the contacts the main phone sends. Returns how many keys were new.
+    pub async fn contacts_from_storage(&mut self) -> Result<usize, Error<S::Error>> {
+        match self.read_storage().await? {
+            Some(contents) => self.save_restored_contacts(&contents.records).await,
+            None => Ok(0),
+        }
+    }
+
+    /// Saves the contacts in `records` that the store lacks, and the profile
+    /// keys it lacks or holds otherwise; a stored contact is kept as it is.
+    /// Returns how many keys were new.
+    async fn save_restored_contacts(
+        &mut self,
+        records: &[(Vec<u8>, StorageRecord)],
+    ) -> Result<usize, Error<S::Error>> {
         let ours = self.registration_data().service_ids.aci;
-        for contact in restored_contacts(&contents.records, ours) {
+        for contact in restored_contacts(records, ours) {
             let id = ServiceId::Aci(contact.uuid.into());
             if self.store.contact_by_id(&id).await?.is_none() {
                 self.store.save_contact(&contact).await?;
             }
         }
-        Ok(Some(contents))
+        let mut new = 0;
+        for (uuid, key) in restored_profile_keys(records, ours) {
+            let id = ServiceId::Aci(uuid.into());
+            if self.store.profile_key(&id).await?.map(|k| k.get_bytes()) != Some(key.get_bytes()) {
+                self.store.upsert_profile_key(&uuid, key).await?;
+                new += 1;
+            }
+        }
+        Ok(new)
     }
 
     /// After a re-registration gave the account a new key, writes the
@@ -192,6 +221,20 @@ pub fn restored_contacts(records: &[(Vec<u8>, StorageRecord)], ours: Uuid) -> Ve
         .collect()
 }
 
+/// The profile keys `records` hold for accounts other than `ours`.
+pub fn restored_profile_keys(
+    records: &[(Vec<u8>, StorageRecord)],
+    ours: Uuid,
+) -> Vec<(Uuid, ProfileKey)> {
+    restored_contacts(records, ours)
+        .into_iter()
+        .filter_map(|contact| {
+            let key: [u8; 32] = contact.profile_key.as_slice().try_into().ok()?;
+            Some((contact.uuid, ProfileKey::create(key)))
+        })
+        .collect()
+}
+
 /// The master keys of the groups in `records`.
 pub fn restored_groups(records: &[(Vec<u8>, StorageRecord)]) -> Vec<GroupMasterKeyBytes> {
     records
@@ -306,7 +349,7 @@ mod tests {
 
     use super::{
         account_record, contact_record, group_record, restored_contacts, restored_groups,
-        rewritten, storage_update,
+        restored_profile_keys, rewritten, storage_update,
     };
     use crate::manager::{StorageContents, StorageUpdate};
     use crate::model::contacts::Contact;
@@ -537,6 +580,34 @@ mod tests {
             vec![ACI]
         );
         assert_eq!(restored[0].phone_number, None);
+    }
+
+    // Signal keeps profile keys here, not in the contacts a main phone
+    // sends: a linked device looks its contacts' numbers up with them.
+    #[test]
+    fn contact_records_give_their_profile_keys() {
+        let without = Contact {
+            uuid: OURS,
+            ..contact(vec![])
+        };
+        let keys = restored_profile_keys(
+            &records(vec![
+                contact_record(&contact(vec![5; 32])),
+                contact_record(&without),
+                contact_record(&Contact {
+                    uuid: Uuid::from_u128(7),
+                    ..contact(vec![5; 3])
+                }),
+            ]),
+            Uuid::from_u128(1),
+        );
+
+        assert_eq!(
+            keys.iter()
+                .map(|(uuid, key)| (*uuid, key.get_bytes()))
+                .collect::<Vec<_>>(),
+            vec![(ACI, [5; 32])]
+        );
     }
 
     #[test]
